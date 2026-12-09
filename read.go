@@ -766,9 +766,7 @@ func (v Value) Len() int {
 }
 
 func (r *Reader) resolve(parent objptr, x interface{}, depth int) Value {
-	if r != nil && !r.deadline.IsZero() && time.Now().After(r.deadline) {
-		panic(ErrDeadline)
-	}
+	r.checkDeadline()
 	if ptr, ok := x.(objptr); ok {
 		if ptr.id >= uint32(len(r.xref)) {
 			return Value{}
@@ -1126,6 +1124,12 @@ var ErrDeadline = fmt.Errorf("pdf: reader deadline exceeded")
 // to stop them that callers can recover from. Set it before r is shared.
 func (r *Reader) SetDeadline(t time.Time) {
 	r.deadline = t
+}
+
+func (r *Reader) checkDeadline() {
+	if r != nil && !r.deadline.IsZero() && time.Now().After(r.deadline) {
+		panic(ErrDeadline)
+	}
 }
 
 func okayV4(encrypt dict) bool {

@@ -594,8 +594,13 @@ func popArgs(stk *Stack) []Value {
 // recoverTo recovers from a panic raised while parsing PDF content and stores
 // it in err, after calling reset to discard any partially built result. It is
 // meant to be deferred by methods that use panic-based parse error handling.
+// A passed deadline stops the whole read, not just this page, so callers that
+// skip a page's error still stop.
 func recoverTo(err *error, reset func()) {
 	if r := recover(); r != nil {
+		if r == ErrDeadline {
+			panic(r)
+		}
 		reset()
 		*err = errors.New(fmt.Sprint(r))
 	}

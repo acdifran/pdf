@@ -409,3 +409,39 @@ func TestCmapDecodeBFRangeArrayAcrossLowByte(t *testing.T) {
 		t.Fatalf("Decode = %q, want %q", got, want)
 	}
 }
+
+func TestInterpretChecksDeadline(t *testing.T) {
+	data := buildContentPDF(strings.Repeat("q Q ", 2000))
+	r, err := NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	strm := r.Page(1).V.Key("Contents")
+	ops := 0
+	p := withTimeout(t, func() {
+		Interpret(strm, func(*Stack, string) {
+			ops++
+			r.SetDeadline(time.Now().Add(-time.Second))
+		})
+	})
+	if p != ErrDeadline {
+		t.Fatalf("panic = %v, want ErrDeadline", p)
+	}
+	if ops >= 4000 {
+		t.Fatalf("ran all %d operators before stopping", ops)
+	}
+}
+
+func TestGetPlainTextPassesDeadlineOn(t *testing.T) {
+	data := buildContentPDF("BT (hello) Tj ET")
+	r, err := NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := r.Page(1)
+	r.SetDeadline(time.Now().Add(-time.Second))
+	p := withTimeout(t, func() { _, _ = page.GetPlainText(nil) })
+	if p != ErrDeadline {
+		t.Fatalf("panic = %v, want ErrDeadline", p)
+	}
+}

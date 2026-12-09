@@ -72,8 +72,15 @@ func Interpret(strm Value, do func(stk *Stack, op string)) {
 	b.allowObjptr = false
 	b.allowStream = false
 
+	// A content stream can decode to far more tokens than the file's size
+	// suggests, and reading them calls resolve rarely, so the deadline is
+	// checked here too.
+	tokens := 0
 Reading:
 	for {
+		if tokens++; tokens%1024 == 0 {
+			strm.r.checkDeadline()
+		}
 		tok := b.readToken()
 		if tok == io.EOF {
 			break
@@ -171,7 +178,7 @@ func readObjectRecover(b *buffer) (obj object, ok bool) {
 			// "discard this operand and keep going". Anything else (nil
 			// deref, index out of range, ...) is a genuine bug and must not
 			// be silently swallowed as malformed input.
-			if _, isRuntime := r.(runtime.Error); isRuntime {
+			if _, isRuntime := r.(runtime.Error); isRuntime || r == ErrDeadline {
 				panic(r)
 			}
 			obj, ok = nil, false
