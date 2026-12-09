@@ -138,7 +138,7 @@ func NewReaderEncrypted(f io.ReaderAt, size int64, pw func() string) (r *Reader,
 
 	buf := make([]byte, 10)
 	f.ReadAt(buf, 0)
-	if !bytes.HasPrefix(buf, []byte("%PDF-1.")) || buf[7] < '0' || buf[7] > '7' || buf[8] != '\r' && buf[8] != '\n' {
+	if !validHeader(buf) {
 		return nil, fmt.Errorf("not a PDF file: invalid header")
 	}
 	end := size
@@ -200,6 +200,18 @@ func NewReaderEncrypted(f io.ReaderAt, size int64, pw func() string) (r *Reader,
 	return nil, err
 }
 
+// PDF 2.0 (ISO 32000-2) keeps the 1.7 file structure, so the rest of the
+// reader applies unchanged.
+func validHeader(buf []byte) bool {
+	switch {
+	case bytes.HasPrefix(buf, []byte("%PDF-1.")) && buf[7] >= '0' && buf[7] <= '7':
+	case bytes.HasPrefix(buf, []byte("%PDF-2.")) && buf[7] >= '0' && buf[7] <= '9':
+	default:
+		return false
+	}
+	return buf[8] == '\r' || buf[8] == '\n'
+}
+
 // Trailer returns the file's Trailer value.
 func (r *Reader) Trailer() Value {
 	return Value{r, r.trailerptr, r.trailer}
@@ -222,11 +234,16 @@ func readXref(r *Reader, b *buffer) ([]xref, objptr, dict, error) {
 // positioned at the start of each previous section and must return that
 // section's own /Prev entry (or nil) to continue the chain.
 func readPrevXrefs(r *Reader, first object, parse func(b *buffer) (object, error)) error {
+	seen := make(map[int64]bool)
 	for prev := first; prev != nil; {
 		off, ok := prev.(int64)
 		if !ok {
 			return fmt.Errorf("malformed PDF: xref Prev is not integer: %v", prev)
 		}
+		if seen[off] {
+			return fmt.Errorf("malformed PDF: xref Prev loop at offset %d", off)
+		}
+		seen[off] = true
 		b := newBuffer(io.NewSectionReader(r.f, off, r.end-off), off)
 		next, err := parse(b)
 		if err != nil {
@@ -752,7 +769,8 @@ func (r *Reader) resolve(parent objptr, x interface{}) Value {
 		}
 		var obj object
 		if xref.inStream {
-			strm := r.resolve(parent, xref.stream)
+			seen := make(map[objptr]bool)
+			strm := r.objStream(parent, xref.stream, seen)
 		Search:
 			for {
 				if strm.Kind() != Stream {
@@ -777,11 +795,11 @@ func (r *Reader) resolve(parent objptr, x interface{}) Value {
 						break Search
 					}
 				}
-				ext := strm.Key("Extends")
-				if ext.Kind() != Stream {
+				ext, ok := strm.data.(stream).hdr["Extends"].(objptr)
+				if !ok {
 					panic("cannot find object in stream")
 				}
-				strm = ext
+				strm = r.objStream(strm.ptr, ext, seen)
 			}
 		} else {
 			b := newBuffer(io.NewSectionReader(r.f, xref.offset, r.end-xref.offset), xref.offset)
@@ -809,6 +827,21 @@ func (r *Reader) resolve(parent objptr, x interface{}) Value {
 	default:
 		panic(fmt.Errorf("unexpected value type %T in resolve", x))
 	}
+}
+
+// A stream can't be stored in an object stream (ISO 32000-1 7.5.7), and an
+// /Extends chain can't revisit a stream; a malformed file that breaks either
+// rule would otherwise make resolve recurse or loop forever, which recover
+// can't stop.
+func (r *Reader) objStream(parent, ptr objptr, seen map[objptr]bool) Value {
+	if seen[ptr] {
+		panic(fmt.Errorf("object stream %v: /Extends loop", ptr))
+	}
+	seen[ptr] = true
+	if int(ptr.id) < len(r.xref) && r.xref[ptr.id].inStream {
+		panic(fmt.Errorf("object stream %v is inside an object stream", ptr))
+	}
+	return r.resolve(parent, ptr)
 }
 
 type errorReadCloser struct {
