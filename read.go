@@ -214,7 +214,7 @@ func validHeader(buf []byte) bool {
 
 // Trailer returns the file's Trailer value.
 func (r *Reader) Trailer() Value {
-	return Value{r, r.trailerptr, r.trailer}
+	return Value{r: r, ptr: r.trailerptr, data: r.trailer}
 }
 
 func readXref(r *Reader, b *buffer) ([]xref, objptr, dict, error) {
@@ -289,7 +289,7 @@ func readXrefStream(r *Reader, b *buffer) ([]xref, objptr, dict, error) {
 		if !ok {
 			return nil, fmt.Errorf("malformed PDF: xref prev stream not found: %v", objfmt(obj))
 		}
-		prev := Value{r, objptr{}, prevstrm}
+		prev := Value{r: r, data: prevstrm}
 		if prev.Kind() != Stream {
 			return nil, fmt.Errorf("malformed PDF: xref prev stream is not stream: %v", prev)
 		}
@@ -339,7 +339,7 @@ func readXrefStreamData(r *Reader, strm stream, table []xref, size int64) ([]xre
 		return nil, fmt.Errorf("invalid W array %v", objfmt(ww))
 	}
 
-	v := Value{r, objptr{}, strm}
+	v := Value{r: r, data: strm}
 	wtotal := 0
 	for _, wid := range w {
 		wtotal += wid
@@ -494,9 +494,10 @@ func findLastLine(buf []byte, s string) int {
 // A Value is a single PDF value, such as an integer, dictionary, or array.
 // The zero Value is a PDF null (Kind() == Null, IsNull() = true).
 type Value struct {
-	r    *Reader
-	ptr  objptr
-	data interface{}
+	r     *Reader
+	ptr   objptr
+	data  interface{}
+	depth int
 }
 
 // IsNull reports whether the value is a null. It is equivalent to Kind() == Null.
@@ -714,7 +715,7 @@ func (v Value) Key(key string) Value {
 		}
 		x = strm.hdr
 	}
-	return v.r.resolve(v.ptr, x[name(key)])
+	return v.r.resolve(v.ptr, x[name(key)], v.depth)
 }
 
 // Keys returns a sorted list of the keys in the dictionary v.
@@ -745,7 +746,7 @@ func (v Value) Index(i int) Value {
 	if !ok || i < 0 || i >= len(x) {
 		return Value{}
 	}
-	return v.r.resolve(v.ptr, x[i])
+	return v.r.resolve(v.ptr, x[i], v.depth)
 }
 
 // Len returns the length of the array v.
@@ -758,7 +759,7 @@ func (v Value) Len() int {
 	return len(x)
 }
 
-func (r *Reader) resolve(parent objptr, x interface{}) Value {
+func (r *Reader) resolve(parent objptr, x interface{}, depth int) Value {
 	if ptr, ok := x.(objptr); ok {
 		if ptr.id >= uint32(len(r.xref)) {
 			return Value{}
@@ -770,7 +771,7 @@ func (r *Reader) resolve(parent objptr, x interface{}) Value {
 		var obj object
 		if xref.inStream {
 			seen := make(map[objptr]bool)
-			strm := r.objStream(parent, xref.stream, seen)
+			strm := r.objStream(parent, xref.stream, seen, depth+1)
 		Search:
 			for {
 				if strm.Kind() != Stream {
@@ -799,7 +800,7 @@ func (r *Reader) resolve(parent objptr, x interface{}) Value {
 				if !ok {
 					panic("cannot find object in stream")
 				}
-				strm = r.objStream(strm.ptr, ext, seen)
+				strm = r.objStream(strm.ptr, ext, seen, depth+1)
 			}
 		} else {
 			b := newBuffer(io.NewSectionReader(r.f, xref.offset, r.end-xref.offset), xref.offset)
@@ -821,27 +822,31 @@ func (r *Reader) resolve(parent objptr, x interface{}) Value {
 
 	switch x := x.(type) {
 	case nil, bool, int64, float64, name, dict, array, stream:
-		return Value{r, parent, x}
+		return Value{r: r, ptr: parent, data: x, depth: depth}
 	case string:
-		return Value{r, parent, x}
+		return Value{r: r, ptr: parent, data: x, depth: depth}
 	default:
 		panic(fmt.Errorf("unexpected value type %T in resolve", x))
 	}
 }
 
-// A stream can't be stored in an object stream (ISO 32000-1 7.5.7), and an
-// /Extends chain can't revisit a stream; a malformed file that breaks either
-// rule would otherwise make resolve recurse or loop forever, which recover
-// can't stop.
-func (r *Reader) objStream(parent, ptr objptr, seen map[objptr]bool) Value {
+// Reading an object stream's header (/N, /Length, /Filter, /Extends, ...) can
+// resolve objects stored in object streams, and a malformed file can make that
+// lead back to the same stream. The recursion would end in a stack overflow,
+// which recover can't stop, so nesting is capped. Values carry their depth so
+// header reads made later (such as Reader resolving /Length) count too.
+const maxObjStmDepth = 16
+
+// An /Extends chain can't revisit a stream, or the search would loop forever.
+func (r *Reader) objStream(parent, ptr objptr, seen map[objptr]bool, depth int) Value {
+	if depth > maxObjStmDepth {
+		panic(fmt.Errorf("object stream %v: nested more than %d deep", ptr, maxObjStmDepth))
+	}
 	if seen[ptr] {
 		panic(fmt.Errorf("object stream %v: /Extends loop", ptr))
 	}
 	seen[ptr] = true
-	if int(ptr.id) < len(r.xref) && r.xref[ptr.id].inStream {
-		panic(fmt.Errorf("object stream %v is inside an object stream", ptr))
-	}
-	return r.resolve(parent, ptr)
+	return r.resolve(parent, ptr, depth)
 }
 
 type errorReadCloser struct {
@@ -991,7 +996,7 @@ const (
 
 func (r *Reader) initEncrypt(password string) error {
 	// See PDF 32000-1:2008, §7.6.
-	encrypt, _ := r.resolve(objptr{}, r.trailer["Encrypt"]).data.(dict)
+	encrypt, _ := r.resolve(objptr{}, r.trailer["Encrypt"], 0).data.(dict)
 	if encrypt["Filter"] != name("Standard") {
 		return fmt.Errorf("unsupported PDF: encryption filter %v", objfmt(encrypt["Filter"]))
 	}

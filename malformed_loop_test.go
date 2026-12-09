@@ -157,7 +157,7 @@ func TestResolveStopsOnExtendsLoop(t *testing.T) {
 	}
 }
 
-func TestResolveRejectsNestedObjectStream(t *testing.T) {
+func TestResolveStopsOnSelfNestedObjectStream(t *testing.T) {
 	data := buildPDF("%PDF-1.7", map[int]xrefEntry{
 		1: {body: "<< /Type /Catalog /A 3 0 R >>"},
 		2: {strm: 2, idx: 0},
@@ -168,8 +168,50 @@ func TestResolveRejectsNestedObjectStream(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := withTimeout(t, func() { r.Trailer().Key("Root").Key("A") })
-	if p == nil || !strings.Contains(fmt.Sprint(p), "inside an object stream") {
-		t.Fatalf("panic = %v, want object stream inside an object stream", p)
+	if p == nil || !strings.Contains(fmt.Sprint(p), "nested more than") {
+		t.Fatalf("panic = %v, want nesting error", p)
+	}
+}
+
+func TestResolveStopsOnHeaderReferenceIntoSameStream(t *testing.T) {
+	for _, key := range []string{"N", "Length"} {
+		t.Run(key, func(t *testing.T) {
+			strm := objStm("", "2 1")
+			if key == "N" {
+				strm = strings.Replace(strm, "/N 1", "/N 2 0 R", 1)
+			} else {
+				strm = strings.Replace(strm, "/Length ", "/Length 2 0 R /OldLength ", 1)
+			}
+			data := buildPDF("%PDF-1.7", map[int]xrefEntry{
+				1: {body: "<< /Type /Catalog /A 2 0 R >>"},
+				2: {strm: 3, idx: 0},
+				3: {body: strm},
+			})
+			r, err := NewReader(bytes.NewReader(data), int64(len(data)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := withTimeout(t, func() { r.Trailer().Key("Root").Key("A") })
+			if p == nil || !strings.Contains(fmt.Sprint(p), "nested more than") {
+				t.Fatalf("panic = %v, want nesting error", p)
+			}
+		})
+	}
+}
+
+func TestResolveAllowsIndirectHeaderValues(t *testing.T) {
+	data := buildPDF("%PDF-1.7", map[int]xrefEntry{
+		1: {body: "<< /Type /Catalog /A 2 0 R >>"},
+		2: {strm: 3, idx: 0},
+		3: {body: strings.Replace(objStm("", "2 (found)"), "/N 1", "/N 4 0 R", 1)},
+		4: {body: "1"},
+	})
+	r, err := NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := r.Trailer().Key("Root").Key("A").RawString(); got != "found" {
+		t.Fatalf("A = %q, want %q", got, "found")
 	}
 }
 
@@ -189,5 +231,42 @@ func TestNewReaderStopsOnPrevLoop(t *testing.T) {
 	}
 	if err == nil || !strings.Contains(err.Error(), "Prev loop") {
 		t.Fatalf("err = %v, want Prev loop", err)
+	}
+}
+
+func TestPageStopsOnKidsCycle(t *testing.T) {
+	data := buildPDF("%PDF-1.7", map[int]xrefEntry{
+		1: {body: "<< /Type /Catalog /Pages 2 0 R >>"},
+		2: {body: "<< /Type /Pages /Count 5 /Kids [2 0 R] >>"},
+	})
+	r, err := NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var page Page
+	if p := withTimeout(t, func() { page = r.Page(1) }); p != nil {
+		t.Fatalf("panic: %v", p)
+	}
+	if !page.V.IsNull() {
+		t.Fatalf("Page(1) = %v, want null", page.V)
+	}
+}
+
+func TestResourcesStopsOnParentCycle(t *testing.T) {
+	data := buildPDF("%PDF-1.7", map[int]xrefEntry{
+		1: {body: "<< /Type /Catalog /Pages 2 0 R >>"},
+		2: {body: "<< /Type /Pages /Count 1 /Kids [3 0 R] >>"},
+		3: {body: "<< /Type /Page /Parent 3 0 R >>"},
+	})
+	r, err := NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var res Value
+	if p := withTimeout(t, func() { res = r.Page(1).Resources() }); p != nil {
+		t.Fatalf("panic: %v", p)
+	}
+	if !res.IsNull() {
+		t.Fatalf("Resources = %v, want null", res)
 	}
 }

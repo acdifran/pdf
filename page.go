@@ -25,8 +25,12 @@ type Page struct {
 func (r *Reader) Page(num int) Page {
 	num-- // now 0-indexed
 	page := r.Trailer().Key("Root").Key("Pages")
+	steps := 0
 Search:
 	for page.Key("Type").Name() == "Pages" {
+		if steps++; steps > len(r.xref) {
+			return Page{}
+		}
 		count := int(page.Key("Count").Int64())
 		if count < num {
 			return Page{}
@@ -113,8 +117,12 @@ func (r *Reader) GetStyledTexts() (sentences []Text, err error) {
 	return sentences, err
 }
 
+// A page tree node is a distinct object, so a walk longer than the object
+// count has hit a /Kids or /Parent cycle and would otherwise loop forever.
 func (p Page) findInherited(key string) Value {
-	for v := p.V; !v.IsNull(); v = v.Key("Parent") {
+	steps := 0
+	for v := p.V; !v.IsNull() && steps <= len(v.r.xref); v = v.Key("Parent") {
+		steps++
 		if r := v.Key(key); !r.IsNull() {
 			return r
 		}
