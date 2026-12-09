@@ -68,6 +68,7 @@ func Interpret(strm Value, do func(stk *Stack, op string)) {
 	}
 
 	b := newBuffer(rd, 0)
+	b.deadline = strm.r
 	b.allowEOF = true
 	b.allowObjptr = false
 	b.allowStream = false

@@ -52,6 +52,11 @@ type buffer struct {
 	useAES      bool
 	objptr      objptr
 	depth       int // current object nesting depth
+
+	// Decoded streams can be far larger than the file, and a token such as
+	// a run of white space can span many reloads, so the deadline is
+	// checked on each one.
+	deadline *Reader
 }
 
 // newBuffer returns a new buffer reading from r at the given offset.
@@ -82,6 +87,7 @@ func (b *buffer) errorf(format string, args ...interface{}) {
 }
 
 func (b *buffer) reload() bool {
+	b.deadline.checkDeadline()
 	n := cap(b.buf) - int(b.offset%int64(cap(b.buf)))
 	n, err := b.r.Read(b.buf[:n])
 	if n == 0 && err != nil {

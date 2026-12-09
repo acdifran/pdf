@@ -793,6 +793,7 @@ func (r *Reader) resolve(parent objptr, x interface{}, depth int) Value {
 					panic("missing First")
 				}
 				b := newBuffer(strm.Reader(), 0)
+				b.deadline = r
 				b.allowEOF = true
 				for i := 0; i < n; i++ {
 					id, ok1 := b.readToken().(int64)

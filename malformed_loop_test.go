@@ -445,3 +445,25 @@ func TestGetPlainTextPassesDeadlineOn(t *testing.T) {
 		t.Fatalf("panic = %v, want ErrDeadline", p)
 	}
 }
+
+func TestInterpretChecksDeadlineInsideALongToken(t *testing.T) {
+	data := buildContentPDF("q " + strings.Repeat(" ", 100000) + "Q")
+	r, err := NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	strm := r.Page(1).V.Key("Contents")
+	var ops []string
+	p := withTimeout(t, func() {
+		Interpret(strm, func(_ *Stack, op string) {
+			ops = append(ops, op)
+			r.SetDeadline(time.Now().Add(-time.Second))
+		})
+	})
+	if p != ErrDeadline {
+		t.Fatalf("panic = %v, want ErrDeadline", p)
+	}
+	if len(ops) != 1 {
+		t.Fatalf("ops = %v, want only q before stopping", ops)
+	}
+}
