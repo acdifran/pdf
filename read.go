@@ -72,6 +72,8 @@ import (
 	"os"
 	"sort"
 	"strconv"
+	"sync"
+	"time"
 )
 
 // DebugOn is responsible for logging messages into stdout. If problems arise during reading, set it true.
@@ -86,6 +88,10 @@ type Reader struct {
 	trailerptr objptr
 	key        []byte
 	useAES     bool
+	deadline   time.Time
+
+	numPageOnce sync.Once
+	numPage     int
 }
 
 type xref struct {
@@ -760,6 +766,9 @@ func (v Value) Len() int {
 }
 
 func (r *Reader) resolve(parent objptr, x interface{}, depth int) Value {
+	if r != nil && !r.deadline.IsZero() && time.Now().After(r.deadline) {
+		panic(ErrDeadline)
+	}
 	if ptr, ok := x.(objptr); ok {
 		if ptr.id >= uint32(len(r.xref)) {
 			return Value{}
@@ -1106,6 +1115,18 @@ func (r *Reader) initEncrypt(password string) error {
 }
 
 var ErrInvalidPassword = fmt.Errorf("encrypted PDF: invalid password")
+
+// ErrDeadline is what reads panic with once the deadline set by SetDeadline
+// has passed.
+var ErrDeadline = fmt.Errorf("pdf: reader deadline exceeded")
+
+// SetDeadline makes every later read through r panic with ErrDeadline once t
+// has passed. The zero time means no deadline. A malformed file can make some
+// reads do far more work than its size suggests, and a panic is the only way
+// to stop them that callers can recover from. Set it before r is shared.
+func (r *Reader) SetDeadline(t time.Time) {
+	r.deadline = t
+}
 
 func okayV4(encrypt dict) bool {
 	cf, ok := encrypt["CF"].(dict)

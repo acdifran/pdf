@@ -325,17 +325,64 @@ func TestResolveStopsAtEndOfObjectStreamHeader(t *testing.T) {
 	}
 }
 
-func TestNumPageCappedByObjectCount(t *testing.T) {
+func TestNumPageCountsRealPages(t *testing.T) {
 	data := buildPDF("%PDF-1.7", map[int]xrefEntry{
 		1: {body: "<< /Type /Catalog /Pages 2 0 R >>"},
-		2: {body: "<< /Type /Pages /Count 2000000000 /Kids [] >>"},
+		2: {body: "<< /Type /Pages /Count 2000000000 /Kids [3 0 R 3 0 R] >>"},
+		3: {body: "<< /Type /Page /Parent 2 0 R >>"},
 	})
 	r, err := NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := r.NumPage(); got > len(r.xref) {
-		t.Fatalf("NumPage = %d, want at most %d", got, len(r.xref))
+	if got := r.NumPage(); got != 2 {
+		t.Fatalf("NumPage = %d, want 2", got)
+	}
+}
+
+// A sparse xref subsection makes the xref table as long as the file says,
+// so it can't bound a walk.
+func TestPageWalksIgnoreDeclaredXrefSize(t *testing.T) {
+	var buf bytes.Buffer
+	buf.WriteString("%PDF-1.4\n")
+	off1 := buf.Len()
+	buf.WriteString("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+	off2 := buf.Len()
+	buf.WriteString("2 0 obj\n<< /Type /Pages /Count 1000000 /Kids [2 0 R] >>\nendobj\n")
+	x := buf.Len()
+	fmt.Fprintf(&buf, "xref\n0 3\n0000000000 65535 f \n%010d 00000 n \n%010d 00000 n \n199999 1\n0000000000 65535 f \n", off1, off2)
+	fmt.Fprintf(&buf, "trailer\n<< /Size 200000 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", x)
+	data := buf.Bytes()
+	r, err := NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if p := withTimeout(t, func() {
+		for i := 1; i <= 3; i++ {
+			r.Page(i)
+		}
+		if n := r.NumPage(); n != 0 {
+			t.Errorf("NumPage = %d, want 0", n)
+		}
+	}); p != nil {
+		t.Fatalf("panic: %v", p)
+	}
+	if d := time.Since(start); d > 100*time.Millisecond {
+		t.Fatalf("took %v", d)
+	}
+}
+
+func TestSetDeadlineStopsReads(t *testing.T) {
+	data := buildPDF("%PDF-1.7", map[int]xrefEntry{1: {body: "<< /Type /Catalog >>"}})
+	r, err := NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.SetDeadline(time.Now().Add(-time.Second))
+	p := withTimeout(t, func() { r.Trailer().Key("Root") })
+	if p != ErrDeadline {
+		t.Fatalf("panic = %v, want ErrDeadline", p)
 	}
 }
 

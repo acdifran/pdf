@@ -25,17 +25,21 @@ type Page struct {
 func (r *Reader) Page(num int) Page {
 	num-- // now 0-indexed
 	page := r.Trailer().Key("Root").Key("Pages")
-	steps := 0
+	// /Kids entries are indirect references (ISO 32000-1 7.7.3.2), so a node
+	// or Kids array seen twice is a cycle or a shared subtree that would loop
+	// forever or multiply the work.
+	seen := make(map[objptr]bool)
 Search:
 	for page.Key("Type").Name() == "Pages" {
-		if steps++; steps > len(r.xref) {
+		kids := page.Key("Kids")
+		if seen[page.ptr] || seen[kids.ptr] {
 			return Page{}
 		}
+		seen[page.ptr], seen[kids.ptr] = true, true
 		count := int(page.Key("Count").Int64())
 		if count < num {
 			return Page{}
 		}
-		kids := page.Key("Kids")
 		for i := 0; i < kids.Len(); i++ {
 			kid := kids.Index(i)
 			if kid.Key("Type").Name() == "Pages" {
@@ -61,9 +65,37 @@ Search:
 
 // NumPage returns the number of pages in the PDF file.
 func (r *Reader) NumPage() int {
-	// Every page is its own object, so a larger /Count is false, and callers
-	// that loop to it would spin for as long as the file claims.
-	return min(int(r.Trailer().Key("Root").Key("Pages").Key("Count").Int64()), len(r.xref))
+	r.numPageOnce.Do(func() { r.numPage = r.countPages() })
+	return r.numPage
+}
+
+// /Count comes from the file and callers loop to it, so it is capped by the
+// pages the tree really holds. Each node and Kids array is walked once, so a
+// tree that shares or cycles back to them costs no more than its size.
+func (r *Reader) countPages() int {
+	root := r.Trailer().Key("Root").Key("Pages")
+	limit := int(root.Key("Count").Int64())
+	seen := make(map[objptr]bool)
+	n := 0
+	stack := []Value{root}
+	for len(stack) > 0 && n < limit {
+		v := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		switch v.Key("Type").Name() {
+		case "Page":
+			n++
+		case "Pages":
+			kids := v.Key("Kids")
+			if seen[v.ptr] || seen[kids.ptr] {
+				continue
+			}
+			seen[v.ptr], seen[kids.ptr] = true, true
+			for i := kids.Len() - 1; i >= 0; i-- {
+				stack = append(stack, kids.Index(i))
+			}
+		}
+	}
+	return n
 }
 
 // GetPlainText returns all the text in the PDF file
@@ -119,12 +151,12 @@ func (r *Reader) GetStyledTexts() (sentences []Text, err error) {
 	return sentences, err
 }
 
-// A page tree node is a distinct object, so a walk longer than the object
-// count has hit a /Kids or /Parent cycle and would otherwise loop forever.
+// /Parent is an indirect reference, so a node seen twice is a cycle that would
+// loop forever.
 func (p Page) findInherited(key string) Value {
-	steps := 0
-	for v := p.V; !v.IsNull() && steps <= len(v.r.xref); v = v.Key("Parent") {
-		steps++
+	seen := make(map[objptr]bool)
+	for v := p.V; !v.IsNull() && !seen[v.ptr]; v = v.Key("Parent") {
+		seen[v.ptr] = true
 		if r := v.Key(key); !r.IsNull() {
 			return r
 		}
