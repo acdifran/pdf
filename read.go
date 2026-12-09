@@ -788,8 +788,11 @@ func (r *Reader) resolve(parent objptr, x interface{}, depth int) Value {
 				b := newBuffer(strm.Reader(), 0)
 				b.allowEOF = true
 				for i := 0; i < n; i++ {
-					id, _ := b.readToken().(int64)
-					off, _ := b.readToken().(int64)
+					id, ok1 := b.readToken().(int64)
+					off, ok2 := b.readToken().(int64)
+					if !ok1 || !ok2 {
+						break
+					}
 					if uint32(id) == ptr.id {
 						b.seekForward(first + off)
 						x = b.readObject()
@@ -830,17 +833,18 @@ func (r *Reader) resolve(parent objptr, x interface{}, depth int) Value {
 	}
 }
 
-// Reading an object stream's header (/N, /Length, /Filter, /Extends, ...) can
-// resolve objects stored in object streams, and a malformed file can make that
-// lead back to the same stream. The recursion would end in a stack overflow,
-// which recover can't stop, so nesting is capped. Values carry their depth so
-// header reads made later (such as Reader resolving /Length) count too.
-const maxObjStmDepth = 16
+// An object stream's header (/N, /First, /Length, /Filter, ...) may only refer
+// to uncompressed objects, and a stream can't be stored in an object stream
+// (ISO 32000-1 7.5.7). A malformed file that breaks this can lead back to the
+// same stream, recursing to a stack overflow that recover can't stop, or fan
+// out across nested streams with exponential work. Values carry their depth
+// so header reads made later (such as Reader resolving /Length) count too.
+const maxObjStmDepth = 1
 
 // An /Extends chain can't revisit a stream, or the search would loop forever.
 func (r *Reader) objStream(parent, ptr objptr, seen map[objptr]bool, depth int) Value {
 	if depth > maxObjStmDepth {
-		panic(fmt.Errorf("object stream %v: nested more than %d deep", ptr, maxObjStmDepth))
+		panic(fmt.Errorf("object stream %v: nested object streams are not supported", ptr))
 	}
 	if seen[ptr] {
 		panic(fmt.Errorf("object stream %v: /Extends loop", ptr))

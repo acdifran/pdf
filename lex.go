@@ -198,10 +198,11 @@ func (b *buffer) readHexString() token {
 		}
 	Loop2:
 		c2 := b.readByte()
-		if b.eof {
-			break
-		}
-		if isSpace(c2) {
+		// ISO 32000-1 7.3.4.3: an odd final digit is read as if followed by 0.
+		last := c2 == '>' || b.eof
+		if last {
+			c2 = '0'
+		} else if isSpace(c2) {
 			goto Loop2
 		}
 		x := unhex(c)<<4 | unhex(c2)
@@ -210,6 +211,9 @@ func (b *buffer) readHexString() token {
 			break
 		}
 		tmp = append(tmp, byte(x))
+		if last {
+			break
+		}
 	}
 	b.tmp = tmp
 	return string(tmp)

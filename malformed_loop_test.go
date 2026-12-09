@@ -168,8 +168,8 @@ func TestResolveStopsOnSelfNestedObjectStream(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := withTimeout(t, func() { r.Trailer().Key("Root").Key("A") })
-	if p == nil || !strings.Contains(fmt.Sprint(p), "nested more than") {
-		t.Fatalf("panic = %v, want nesting error", p)
+	if p == nil || !strings.Contains(fmt.Sprint(p), "nested object streams") {
+		t.Fatalf("panic = %v, want nested object streams error", p)
 	}
 }
 
@@ -192,8 +192,8 @@ func TestResolveStopsOnHeaderReferenceIntoSameStream(t *testing.T) {
 				t.Fatal(err)
 			}
 			p := withTimeout(t, func() { r.Trailer().Key("Root").Key("A") })
-			if p == nil || !strings.Contains(fmt.Sprint(p), "nested more than") {
-				t.Fatalf("panic = %v, want nesting error", p)
+			if p == nil || !strings.Contains(fmt.Sprint(p), "nested object streams") {
+				t.Fatalf("panic = %v, want nested object streams error", p)
 			}
 		})
 	}
@@ -268,5 +268,78 @@ func TestResourcesStopsOnParentCycle(t *testing.T) {
 	}
 	if !res.IsNull() {
 		t.Fatalf("Resources = %v, want null", res)
+	}
+}
+
+func TestResolveRejectsHeaderReferenceIntoAnotherStream(t *testing.T) {
+	data := buildPDF("%PDF-1.7", map[int]xrefEntry{
+		1: {body: "<< /Type /Catalog /A 2 0 R >>"},
+		2: {strm: 3, idx: 0},
+		3: {body: strings.Replace(objStm("", "2 (x)"), "/N 1", "/N 4 0 R", 1)},
+		4: {strm: 5, idx: 0},
+		5: {body: objStm("", "4 1")},
+	})
+	r, err := NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := withTimeout(t, func() { r.Trailer().Key("Root").Key("A") })
+	if p == nil || !strings.Contains(fmt.Sprint(p), "nested object streams") {
+		t.Fatalf("panic = %v, want nested object streams error", p)
+	}
+}
+
+func TestResolveStopsAtEndOfObjectStreamHeader(t *testing.T) {
+	data := buildPDF("%PDF-1.7", map[int]xrefEntry{
+		1: {body: "<< /Type /Catalog /Missing 4 0 R >>"},
+		2: {body: strings.Replace(objStm("", "3 (x)"), "/N 1", "/N 1000000000000", 1)},
+		3: {strm: 2, idx: 0},
+		4: {strm: 2, idx: 1},
+	})
+	r, err := NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := withTimeout(t, func() { r.Trailer().Key("Root").Key("Missing") })
+	if p == nil || !strings.Contains(fmt.Sprint(p), "cannot find object") {
+		t.Fatalf("panic = %v, want cannot find object", p)
+	}
+}
+
+func TestNumPageCappedByObjectCount(t *testing.T) {
+	data := buildPDF("%PDF-1.7", map[int]xrefEntry{
+		1: {body: "<< /Type /Catalog /Pages 2 0 R >>"},
+		2: {body: "<< /Type /Pages /Count 2000000000 /Kids [] >>"},
+	})
+	r, err := NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := r.NumPage(); got > len(r.xref) {
+		t.Fatalf("NumPage = %d, want at most %d", got, len(r.xref))
+	}
+}
+
+func TestReadHexStringOddDigits(t *testing.T) {
+	for in, want := range map[string]string{"<414>": "A@", "<4 1 4>": "A@", "<41>": "A"} {
+		if got := newBuffer(strings.NewReader(in), 0).readToken(); got != want {
+			t.Errorf("%s = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestCmapDecodeBFRangeArrayAcrossLowByte(t *testing.T) {
+	dst := make(array, 0x102)
+	for i := range dst {
+		dst[i] = "\x00?"
+	}
+	dst[0x101] = "\x00Z"
+	m := &cmap{
+		bfrange: []bfrange{{lo: "\x00\x00", hi: "\x01\x01", dst: Value{data: dst}}},
+	}
+	m.space[1] = []byteRange{{low: "\x00\x00", high: "\xff\xff"}}
+
+	if got, want := m.Decode("\x01\x01"), "Z"; got != want {
+		t.Fatalf("Decode = %q, want %q", got, want)
 	}
 }

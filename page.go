@@ -61,7 +61,9 @@ Search:
 
 // NumPage returns the number of pages in the PDF file.
 func (r *Reader) NumPage() int {
-	return int(r.Trailer().Key("Root").Key("Pages").Key("Count").Int64())
+	// Every page is its own object, so a larger /Count is false, and callers
+	// that loop to it would spin for as long as the file claims.
+	return min(int(r.Trailer().Key("Root").Key("Pages").Key("Count").Int64()), len(r.xref))
 }
 
 // GetPlainText returns all the text in the PDF file
@@ -379,8 +381,7 @@ Parse:
 								continue Parse
 							}
 							if bfrange.dst.Kind() == Array {
-								n := text[len(text)-1] - bfrange.lo[len(bfrange.lo)-1]
-								v := bfrange.dst.Index(int(n))
+								v := bfrange.dst.Index(int(beUint(text) - beUint(bfrange.lo)))
 								if v.Kind() == String {
 									s := v.RawString()
 									r = append(r, []rune(utf16Decode(s))...)
