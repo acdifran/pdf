@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"runtime"
 	"sort"
 	"strings"
 	"testing"
@@ -465,5 +466,152 @@ func TestInterpretChecksDeadlineInsideALongToken(t *testing.T) {
 	}
 	if len(ops) != 1 {
 		t.Fatalf("ops = %v, want only q before stopping", ops)
+	}
+}
+
+// allocated returns the bytes f allocates.
+func allocated(f func()) uint64 {
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	f()
+	runtime.ReadMemStats(&after)
+	return after.TotalAlloc - before.TotalAlloc
+}
+
+func TestNewReaderCapsDeclaredXrefStreamSize(t *testing.T) {
+	data := buildPDF("%PDF-1.7", map[int]xrefEntry{1: {body: "<< /Type /Catalog >>"}})
+	data = bytes.Replace(data, []byte("/Size 3 /W"), []byte("/Size 10000000 /W"), 1)
+	if !bytes.Contains(data, []byte("/Size 10000000")) {
+		t.Fatal("fixture: /Size not replaced")
+	}
+	// The stream holds 3 entries, not 10000000, so NewReader fails with EOF
+	// either way; what matters is that it fails before reserving the table.
+	n := allocated(func() { _, _ = NewReader(bytes.NewReader(data), int64(len(data))) })
+	if n > 4<<20 {
+		t.Fatalf("allocated %d bytes for a %d-byte file", n, len(data))
+	}
+}
+
+// A file cut from a larger document can keep its numbering, so a small file
+// may use high object numbers.
+func TestNewReaderKeepsHighObjectNumbers(t *testing.T) {
+	var buf bytes.Buffer
+	buf.WriteString("%PDF-1.4\n")
+	off := buf.Len()
+	buf.WriteString("100000 0 obj\n<< /Type /Catalog >>\nendobj\n")
+	x := buf.Len()
+	fmt.Fprintf(&buf, "xref\n0 1\n0000000000 65535 f \n100000 1\n%010d 00000 n \n", off)
+	fmt.Fprintf(&buf, "trailer\n<< /Size 100001 /Root 100000 0 R >>\nstartxref\n%d\n%%%%EOF\n", x)
+	data := buf.Bytes()
+	r, err := NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Trailer().Key("Root").Key("Type").Name() != "Catalog" {
+		t.Fatal("Root not readable")
+	}
+}
+
+func TestNewReaderSkipsXrefStreamNumbersPastMax(t *testing.T) {
+	data := buildPDF("%PDF-1.7", map[int]xrefEntry{1: {body: "<< /Type /Catalog >>"}})
+	data = bytes.Replace(data, []byte("/W [1 4 2]"), []byte("/Index [0 2 10000000 1] /W [1 4 2]"), 1)
+	if !bytes.Contains(data, []byte("/Index")) {
+		t.Fatal("fixture: /Index not added")
+	}
+	var r *Reader
+	var err error
+	n := allocated(func() { r, err = NewReader(bytes.NewReader(data), int64(len(data))) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n > 4<<20 {
+		t.Fatalf("allocated %d bytes for a %d-byte file", n, len(data))
+	}
+	if r.Trailer().Key("Root").Key("Type").Name() != "Catalog" {
+		t.Fatal("Root not readable")
+	}
+}
+
+func TestNewReaderSkipsXrefTableNumbersPastMax(t *testing.T) {
+	var buf bytes.Buffer
+	buf.WriteString("%PDF-1.4\n")
+	off := buf.Len()
+	buf.WriteString("1 0 obj\n<< /Type /Catalog >>\nendobj\n")
+	x := buf.Len()
+	fmt.Fprintf(&buf, "xref\n0 2\n0000000000 65535 f \n%010d 00000 n \n10000000 1\n%010d 00000 n \n", off, off)
+	fmt.Fprintf(&buf, "trailer\n<< /Size 2 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", x)
+	data := buf.Bytes()
+	var r *Reader
+	var err error
+	n := allocated(func() { r, err = NewReader(bytes.NewReader(data), int64(len(data))) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n > 4<<20 {
+		t.Fatalf("allocated %d bytes for a %d-byte file", n, len(data))
+	}
+	if r.Trailer().Key("Root").Key("Type").Name() != "Catalog" {
+		t.Fatal("Root not readable")
+	}
+}
+
+func TestNewReaderRejectsWideXrefStreamW(t *testing.T) {
+	data := buildPDF("%PDF-1.7", map[int]xrefEntry{1: {body: "<< /Type /Catalog >>"}})
+	data = bytes.Replace(data, []byte("/W [1 4 2]"), []byte("/W [1 400000000 2]"), 1)
+	if !bytes.Contains(data, []byte("400000000")) {
+		t.Fatal("fixture: /W not replaced")
+	}
+	var err error
+	n := allocated(func() { _, err = NewReader(bytes.NewReader(data), int64(len(data))) })
+	if err == nil || !strings.Contains(err.Error(), "invalid W array") {
+		t.Fatalf("err = %v, want invalid W array", err)
+	}
+	if n > 4<<20 {
+		t.Fatalf("allocated %d bytes for a %d-byte file", n, len(data))
+	}
+}
+
+func TestNewReaderRejectsZeroWidthXrefStream(t *testing.T) {
+	data := buildPDF("%PDF-1.7", map[int]xrefEntry{1: {body: "<< /Type /Catalog >>"}})
+	data = bytes.Replace(data, []byte("/W [1 4 2]"), []byte("/Index [0 4000000000000000000] /W [0 0 0]"), 1)
+	if !bytes.Contains(data, []byte("/W [0 0 0]")) {
+		t.Fatal("fixture: /W not replaced")
+	}
+	var err error
+	if p := withTimeout(t, func() { _, err = NewReader(bytes.NewReader(data), int64(len(data))) }); p != nil {
+		t.Fatalf("panic: %v", p)
+	}
+	if err == nil || !strings.Contains(err.Error(), "invalid W array") {
+		t.Fatalf("err = %v, want invalid W array", err)
+	}
+}
+
+func TestNewReaderRejectsNegativeTrailerSize(t *testing.T) {
+	var buf bytes.Buffer
+	buf.WriteString("%PDF-1.4\n")
+	off := buf.Len()
+	buf.WriteString("1 0 obj\n<< /Type /Catalog >>\nendobj\n")
+	x := buf.Len()
+	fmt.Fprintf(&buf, "xref\n0 2\n0000000000 65535 f \n%010d 00000 n \n", off)
+	fmt.Fprintf(&buf, "trailer\n<< /Size -1 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", x)
+	data := buf.Bytes()
+	_, err := NewReader(bytes.NewReader(data), int64(len(data)))
+	if err == nil || !strings.Contains(err.Error(), "invalid /Size") {
+		t.Fatalf("err = %v, want invalid /Size", err)
+	}
+}
+
+func TestNewReaderDeadlineCoversXref(t *testing.T) {
+	data := buildPDF("%PDF-1.7", map[int]xrefEntry{1: {body: "<< /Type /Catalog >>"}})
+	_, err := NewReaderDeadline(bytes.NewReader(data), int64(len(data)), time.Now().Add(-time.Second))
+	if err != ErrDeadline {
+		t.Fatalf("err = %v, want ErrDeadline", err)
+	}
+	r, err := NewReaderDeadline(bytes.NewReader(data), int64(len(data)), time.Now().Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Trailer().Key("Root").Key("Type").Name() != "Catalog" {
+		t.Fatal("Root not readable")
 	}
 }

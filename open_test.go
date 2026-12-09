@@ -85,16 +85,20 @@ func TestNewReaderEncryptedStopsOnEmptyPassword(t *testing.T) {
 	}
 }
 
-func TestEnsureXrefLen(t *testing.T) {
-	var table []xref
-	table = ensureXrefLen(table, 3)
-	if len(table) != 4 || cap(table) < 4 {
-		t.Fatalf("len/cap = %d/%d, want len 4", len(table), cap(table))
+func TestXrefSlot(t *testing.T) {
+	table, ok := xrefSlot(nil, 3)
+	if !ok || len(table) != 4 || cap(table) < 4 {
+		t.Fatalf("len/cap = %d/%d ok = %v, want len 4", len(table), cap(table), ok)
 	}
 	table[3] = xref{ptr: objptr{id: 3}}
 	// Already-large-enough table is returned unchanged.
-	table2 := ensureXrefLen(table, 1)
-	if len(table2) != len(table) || table2[3].ptr.id != 3 {
-		t.Fatal("ensureXrefLen mutated an already-sufficient table")
+	table2, ok := xrefSlot(table, 1)
+	if !ok || len(table2) != len(table) || table2[3].ptr.id != 3 {
+		t.Fatal("xrefSlot mutated an already-sufficient table")
+	}
+	for _, x := range []int{-1, maxObjects + 1} {
+		if got, ok := xrefSlot(table, x); ok || len(got) != len(table) {
+			t.Errorf("xrefSlot(%d): ok = %v, len = %d", x, ok, len(got))
+		}
 	}
 }

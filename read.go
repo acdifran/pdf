@@ -126,11 +126,21 @@ func NewReader(f io.ReaderAt, size int64) (*Reader, error) {
 	return NewReaderEncrypted(f, size, nil)
 }
 
+// NewReaderDeadline is NewReader with the deadline of SetDeadline in force
+// from the start, so it also bounds reading the cross-reference data.
+func NewReaderDeadline(f io.ReaderAt, size int64, deadline time.Time) (*Reader, error) {
+	return newReader(f, size, nil, deadline)
+}
+
 // NewReaderEncrypted opens a file for reading, using the data in f with the given total size.
 // If the PDF is encrypted, NewReaderEncrypted calls pw repeatedly to obtain passwords
 // to try. If pw returns the empty string, NewReaderEncrypted stops trying to decrypt
 // the file and returns an error.
 func NewReaderEncrypted(f io.ReaderAt, size int64, pw func() string) (r *Reader, err error) {
+	return newReader(f, size, pw, time.Time{})
+}
+
+func newReader(f io.ReaderAt, size int64, pw func() string, deadline time.Time) (r *Reader, err error) {
 	defer func() {
 		if x := recover(); x != nil {
 			r = nil
@@ -164,8 +174,9 @@ func NewReaderEncrypted(f io.ReaderAt, size int64, pw func() string) (r *Reader,
 	}
 
 	r = &Reader{
-		f:   f,
-		end: end,
+		f:        f,
+		end:      end,
+		deadline: deadline,
 	}
 	pos := end - endChunk + int64(i)
 	b := newBuffer(io.NewSectionReader(f, pos, end-pos), pos)
@@ -177,6 +188,7 @@ func NewReaderEncrypted(f io.ReaderAt, size int64, pw func() string) (r *Reader,
 		return nil, fmt.Errorf("malformed PDF file: startxref not followed by integer")
 	}
 	b = newBuffer(io.NewSectionReader(r.f, startxref, r.end-startxref), startxref)
+	b.deadline = r
 	xref, trailerptr, trailer, err := readXref(r, b)
 	if err != nil {
 		return nil, err
@@ -251,6 +263,7 @@ func readPrevXrefs(r *Reader, first object, parse func(b *buffer) (object, error
 		}
 		seen[off] = true
 		b := newBuffer(io.NewSectionReader(r.f, off, r.end-off), off)
+		b.deadline = r
 		next, err := parse(b)
 		if err != nil {
 			return err
@@ -278,7 +291,13 @@ func readXrefStream(r *Reader, b *buffer) ([]xref, objptr, dict, error) {
 	if !ok {
 		return nil, objptr{}, nil, fmt.Errorf("malformed PDF: xref stream missing Size")
 	}
-	table := make([]xref, size)
+	if size < 0 {
+		return nil, objptr{}, nil, fmt.Errorf("malformed PDF: xref stream has invalid Size %d", size)
+	}
+	// A forged /Size could ask for gigabytes, so it only sizes the first
+	// allocation, capped at about the file's own size; entries past the cap
+	// grow the table.
+	table := make([]xref, min(size, r.end/32, maxObjects+1))
 
 	table, err := readXrefStreamData(r, strm, table, size)
 	if err != nil {
@@ -336,7 +355,9 @@ func readXrefStreamData(r *Reader, strm stream, table []xref, size int64) ([]xre
 	var w []int
 	for _, x := range ww {
 		i, ok := x.(int64)
-		if !ok || int64(int(i)) != i {
+		// decodeInt can't hold more than 8 bytes, and a forged width would
+		// size the entry buffer below.
+		if !ok || i < 0 || i > 8 {
 			return nil, fmt.Errorf("invalid W array %v", objfmt(ww))
 		}
 		w = append(w, int(i))
@@ -350,6 +371,11 @@ func readXrefStreamData(r *Reader, strm stream, table []xref, size int64) ([]xre
 	for _, wid := range w {
 		wtotal += wid
 	}
+	// With no bytes per entry, reading an entry never fails, and /Index alone
+	// would drive the loop below.
+	if wtotal == 0 {
+		return nil, fmt.Errorf("invalid W array %v", objfmt(ww))
+	}
 	buf := make([]byte, wtotal)
 	data := v.Reader()
 	for len(index) > 0 {
@@ -360,6 +386,9 @@ func readXrefStreamData(r *Reader, strm stream, table []xref, size int64) ([]xre
 		}
 		index = index[2:]
 		for i := 0; i < int(n); i++ {
+			if i%1024 == 0 {
+				r.checkDeadline()
+			}
 			_, err := io.ReadFull(data, buf)
 			if err != nil {
 				return nil, fmt.Errorf("error reading xref stream: %v", err)
@@ -371,8 +400,9 @@ func readXrefStreamData(r *Reader, strm stream, table []xref, size int64) ([]xre
 			v2 := decodeInt(buf[w[0] : w[0]+w[1]])
 			v3 := decodeInt(buf[w[0]+w[1] : w[0]+w[1]+w[2]])
 			x := int(start) + i
-			table = ensureXrefLen(table, x)
-			if table[x].ptr != (objptr{}) {
+			var ok bool
+			table, ok = xrefSlot(table, x)
+			if !ok || table[x].ptr != (objptr{}) {
 				continue
 			}
 			switch v1 {
@@ -400,14 +430,23 @@ func decodeInt(b []byte) int {
 	return x
 }
 
-// ensureXrefLen grows table, if needed, so that table[x] is a valid element.
-// The previous idiom (repeatedly append(table[:cap(table)], xref{})) was
-// correct but hard to follow, so this replaces it with an explicit resize.
-func ensureXrefLen(table []xref, x int) []xref {
-	if x < len(table) {
-		return table
+// ISO 32000-1 Annex C gives this as the most indirect objects a file has,
+// and MuPDF caps object numbers here (PDFium skips those past a higher cap).
+// Entries past it are skipped, so a forged number can't grow the table past
+// 256 MB.
+const maxObjects = 8388607
+
+// xrefSlot grows table, if needed, so that table[x] is a valid element. It
+// reports false for an object number out of range, whose entry the caller
+// skips like other invalid ones.
+func xrefSlot(table []xref, x int) ([]xref, bool) {
+	if x < 0 || x > maxObjects {
+		return table, false
 	}
-	return append(table, make([]xref, x-len(table)+1)...)
+	if x < len(table) {
+		return table, true
+	}
+	return append(table, make([]xref, x-len(table)+1)...), true
 }
 
 func readXrefTable(r *Reader, b *buffer) ([]xref, objptr, dict, error) {
@@ -446,6 +485,9 @@ func readXrefTable(r *Reader, b *buffer) ([]xref, objptr, dict, error) {
 	if !ok {
 		return nil, objptr{}, nil, fmt.Errorf("malformed PDF: trailer missing /Size entry")
 	}
+	if size < 0 {
+		return nil, objptr{}, nil, fmt.Errorf("malformed PDF: trailer has invalid /Size %d", size)
+	}
 
 	if size < int64(len(table)) {
 		table = table[:size]
@@ -473,8 +515,9 @@ func readXrefTableData(b *buffer, table []xref) ([]xref, error) {
 				return nil, fmt.Errorf("malformed xref table")
 			}
 			x := int(start) + i
-			table = ensureXrefLen(table, x)
-			if alloc == "n" && table[x].offset == 0 {
+			var ok bool
+			table, ok = xrefSlot(table, x)
+			if ok && alloc == "n" && table[x].offset == 0 {
 				table[x] = xref{ptr: objptr{uint32(x), uint16(gen)}, offset: int64(off)}
 			}
 		}
@@ -815,6 +858,7 @@ func (r *Reader) resolve(parent objptr, x interface{}, depth int) Value {
 			}
 		} else {
 			b := newBuffer(io.NewSectionReader(r.f, xref.offset, r.end-xref.offset), xref.offset)
+			b.deadline = r
 			b.key = r.key
 			b.useAES = r.useAES
 			obj = b.readObject()
