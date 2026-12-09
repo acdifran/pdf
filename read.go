@@ -833,13 +833,13 @@ func (r *Reader) resolve(parent objptr, x interface{}, depth int) Value {
 	}
 }
 
-// An object stream's header (/N, /First, /Length, /Filter, ...) may only refer
-// to uncompressed objects, and a stream can't be stored in an object stream
-// (ISO 32000-1 7.5.7). A malformed file that breaks this can lead back to the
-// same stream, recursing to a stack overflow that recover can't stop, or fan
-// out across nested streams with exponential work. Values carry their depth
-// so header reads made later (such as Reader resolving /Length) count too.
-const maxObjStmDepth = 1
+// An object stream's header (/N, /First, /Filter, ...) may refer to an object
+// in another object stream, but a stream can't be stored in one (ISO 32000-1
+// 7.5.7). Deeper nesting only comes from a malformed file, which can lead back
+// to the same stream, recursing to a stack overflow that recover can't stop,
+// or fan out across nested streams with exponential work. Values carry their
+// depth so header reads made later (such as Reader resolving /Length) count.
+const maxObjStmDepth = 2
 
 // An /Extends chain can't revisit a stream, or the search would loop forever.
 func (r *Reader) objStream(parent, ptr objptr, seen map[objptr]bool, depth int) Value {

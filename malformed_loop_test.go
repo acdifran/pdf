@@ -271,13 +271,32 @@ func TestResourcesStopsOnParentCycle(t *testing.T) {
 	}
 }
 
-func TestResolveRejectsHeaderReferenceIntoAnotherStream(t *testing.T) {
+func TestResolveAllowsHeaderReferenceIntoAnotherStream(t *testing.T) {
 	data := buildPDF("%PDF-1.7", map[int]xrefEntry{
 		1: {body: "<< /Type /Catalog /A 2 0 R >>"},
 		2: {strm: 3, idx: 0},
 		3: {body: strings.Replace(objStm("", "2 (x)"), "/N 1", "/N 4 0 R", 1)},
 		4: {strm: 5, idx: 0},
 		5: {body: objStm("", "4 1")},
+	})
+	r, err := NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := r.Trailer().Key("Root").Key("A").RawString(); got != "x" {
+		t.Fatalf("A = %q, want %q", got, "x")
+	}
+}
+
+func TestResolveRejectsHeaderReferencesNestedTwice(t *testing.T) {
+	data := buildPDF("%PDF-1.7", map[int]xrefEntry{
+		1: {body: "<< /Type /Catalog /A 2 0 R >>"},
+		2: {strm: 3, idx: 0},
+		3: {body: strings.Replace(objStm("", "2 (x)"), "/N 1", "/N 4 0 R", 1)},
+		4: {strm: 5, idx: 0},
+		5: {body: strings.Replace(objStm("", "4 1"), "/N 1", "/N 6 0 R", 1)},
+		6: {strm: 7, idx: 0},
+		7: {body: objStm("", "6 1")},
 	})
 	r, err := NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
