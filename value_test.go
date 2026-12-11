@@ -265,6 +265,12 @@ func TestFindLastLine(t *testing.T) {
 	if got := findLastLine(buf, "startxref"); got != 4 {
 		t.Fatalf("findLastLine = %d, want 4", got)
 	}
+	if got := findLastLine([]byte("abc\nstartxref \t\r\n123\n%%EOF\n"), "startxref"); got != 4 {
+		t.Fatalf("findLastLine(trailing whitespace) = %d, want 4", got)
+	}
+	if got := findLastLine([]byte("abc\nstartxrefs\n123\n%%EOF\n"), "startxref"); got != -1 {
+		t.Fatalf("findLastLine(longer word) = %d, want -1", got)
+	}
 	if got := findLastLine(buf, "missing"); got != -1 {
 		t.Fatalf("findLastLine(missing) = %d, want -1", got)
 	}
