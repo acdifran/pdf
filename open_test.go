@@ -102,3 +102,41 @@ func TestXrefSlot(t *testing.T) {
 		}
 	}
 }
+
+// Shaped like Chase Travel's itineraries, which end nearly every line with a space.
+func TestNewReaderAcceptsTrailingWhitespaceOnHeaderAndStartxref(t *testing.T) {
+	for _, header := range []string{
+		"%PDF-1.7 \n",
+		"%PDF-1.4\t\r\n",
+		"%PDF-2.0  \r",
+		"%PDF-1.7" + strings.Repeat(" ", 40) + "\n",
+	} {
+		var buf bytes.Buffer
+		buf.WriteString(header)
+		offsets := make([]int, 4)
+		objs := []string{
+			"1 0 obj \n<< /Type /Catalog /Pages 2 0 R >> \nendobj \n",
+			"2 0 obj \n<< /Type /Pages /Kids [3 0 R] /Count 1 >> \nendobj \n",
+			"3 0 obj \n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >> \nendobj \n",
+		}
+		for i, obj := range objs {
+			offsets[i+1] = buf.Len()
+			buf.WriteString(obj)
+		}
+		xrefOffset := buf.Len()
+		buf.WriteString("xref \n0 4 \n0000000000 65535 f \n")
+		for i := 1; i <= 3; i++ {
+			fmt.Fprintf(&buf, "%010d 00000 n \n", offsets[i])
+		}
+		fmt.Fprintf(&buf, "trailer \n<< /Size 4 /Root 1 0 R >> \nstartxref \n%d \n%%%%EOF\r\n", xrefOffset)
+		data := buf.Bytes()
+
+		r, err := NewReader(bytes.NewReader(data), int64(len(data)))
+		if err != nil {
+			t.Fatalf("header %q: NewReader: %v", header, err)
+		}
+		if n := r.NumPage(); n != 1 {
+			t.Fatalf("header %q: NumPage = %d, want 1", header, n)
+		}
+	}
+}

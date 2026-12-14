@@ -152,7 +152,7 @@ func newReader(f io.ReaderAt, size int64, pw func() string, deadline time.Time) 
 		}
 	}()
 
-	buf := make([]byte, 10)
+	buf := make([]byte, 1024)
 	f.ReadAt(buf, 0)
 	if !validHeader(buf) {
 		return nil, fmt.Errorf("not a PDF file: invalid header")
@@ -227,7 +227,14 @@ func validHeader(buf []byte) bool {
 	default:
 		return false
 	}
-	return buf[8] == '\r' || buf[8] == '\n'
+	return endsLine(buf[8:])
+}
+
+// Some writers end the header and startxref lines with spaces (Chase Travel's
+// itineraries write "%PDF-1.7 \n" and "startxref \n").
+func endsLine(rest []byte) bool {
+	rest = bytes.TrimLeft(rest, " \t")
+	return len(rest) > 0 && (rest[0] == '\r' || rest[0] == '\n')
 }
 
 // Trailer returns the file's Trailer value.
@@ -533,7 +540,7 @@ func findLastLine(buf []byte, s string) int {
 		if i <= 0 || i+len(bs) >= len(buf) {
 			return -1
 		}
-		if (buf[i-1] == '\n' || buf[i-1] == '\r') && (buf[i+len(bs)] == '\n' || buf[i+len(bs)] == '\r') {
+		if (buf[i-1] == '\n' || buf[i-1] == '\r') && endsLine(buf[i+len(bs):]) {
 			return i
 		}
 		max = i
